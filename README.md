@@ -15,42 +15,7 @@ The examples use a container on `10.0.20.4` and the name `apt-cacher.example.com
 - A router with an arm64 CPU. The image is arm64 only.
 - To build: Docker with Buildx, and `skopeo`.
 
-## Build
-
-```sh
-./build.sh              # writes apt-cacher-arm64.tar
-NO_CACHE=1 ./build.sh   # clean rebuild
-```
-
-The image is based on `arm64v8/debian:bookworm-slim`, and apt-cacher comes from the Debian bookworm archive. `build.sh` fails if the image has an empty or duplicate layer, because RouterOS can't mount such an image.
-
-## Deploy
-
-1. Upload the image:
-
-	```sh
-	scp -O apt-cacher-arm64.tar admin@<router>:storage/apt-cacher-arm64.tar
-	```
-
-2. In `rsc/01-router-apt-cacher.rsc`, set `AUTHORIZED_KEYS`, `ALLOWED_HOSTS`, and the addresses for your network.
-3. Upload the script and import it:
-
-	```sh
-	scp -O rsc/01-router-apt-cacher.rsc admin@<router>:
-	ssh admin@<router> '/import file-name=01-router-apt-cacher.rsc'
-	```
-
-4. Start the container:
-
-	```
-	/container/start [find where comment~"apt-cacher"]
-	```
-
-The script creates the veth, the env and mount lists, and the container. It also adds the address list `apt-cacher-clients`, a forward accept rule for port 3142 placed first in the forward chain (`place-before=0`), and a static DNS entry for the cache name. If you later add a drop rule above it, move the accept rule back to the top.
-
-The container starts on boot (`start-on-boot=yes`).
-
-## Configure
+## Reference
 
 ### Environment variables
 
@@ -60,7 +25,7 @@ Set these in the `apt-cacher` env list. RouterOS reads an env list only when you
 
 | Variable | Default | Description |
 |---|---|---|
-| `ALLOWED_HOSTS` | `192.168.0.0/16` | Clients that may use the cache, in apt-cacher `allowed_hosts` syntax. apt-cacher's own default is localhost only. |
+| `ALLOWED_HOSTS` | a private IPv4 `/16` set in `apt-cacher.sh` | Clients that may use the cache, in apt-cacher `allowed_hosts` syntax. apt-cacher's own default is localhost only. |
 | `AUTHORIZED_KEYS` | unset | OpenSSH public keys for `root`, one per line. If unset, nobody can log in over SSH. |
 | `DAEMON_PORT` | `3142` | TCP port. |
 | `DISTINCT_NAMESPACES` | `1` | `1` keeps each distribution in its own cache directory. `0` shares one directory. |
@@ -90,7 +55,52 @@ An empty value counts as unset, so it falls back to the default. `apt-cacher.sh`
 | 3142/tcp | apt-cacher. |
 | 22/tcp | SSH, public key only. |
 
-### Clients
+### Process model
+
+`apt-cacher.sh` is PID 1. It prepares the cache and log directories, writes the config, starts `apt-cacher -d`, and watches its PID file.
+
+On `SIGTERM` or `SIGINT`, it stops the daemon and exits with status 0. If the daemon dies, the container exits with status 1, and `restart-policy=on-failure` restarts it.
+
+The Debian package uses cron for its report and cache cleanup. The image has no cron, so `apt-cacher.sh` runs both, and logrotate, every `MAINTENANCE_INTERVAL_SECONDS`. Their output goes to `/var/log/apt-cacher/maintenance.log`. `logrotate.conf` rotates the logs weekly or at 32 MB, keeps 8 rotations, and compresses them.
+
+## Procedures
+
+### Build
+
+```sh
+./build.sh              # writes apt-cacher-arm64.tar
+NO_CACHE=1 ./build.sh   # clean rebuild
+```
+
+The image is based on `arm64v8/debian:bookworm-slim`, and apt-cacher comes from the Debian bookworm archive. `build.sh` fails if the image has an empty or duplicate layer, because RouterOS can't mount such an image.
+
+### Deploy
+
+1. Upload the image:
+
+	```sh
+	scp -O apt-cacher-arm64.tar admin@<router>:storage/apt-cacher-arm64.tar
+	```
+
+2. In `rsc/01-router-apt-cacher.rsc`, set `AUTHORIZED_KEYS`, `ALLOWED_HOSTS`, and the addresses for your network.
+3. Upload the script and import it:
+
+	```sh
+	scp -O rsc/01-router-apt-cacher.rsc admin@<router>:
+	ssh admin@<router> '/import file-name=01-router-apt-cacher.rsc'
+	```
+
+4. Start the container:
+
+	```
+	/container/start [find where comment~"apt-cacher"]
+	```
+
+The script creates the veth, the env and mount lists, and the container. It also adds the address list `apt-cacher-clients`, a forward accept rule for port 3142 placed first in the forward chain (`place-before=0`), and a static DNS entry for the cache name. If a drop rule ends up above it, see [Clients time out after you add a firewall rule](#clients-time-out-after-you-add-a-firewall-rule).
+
+The container starts on boot (`start-on-boot=yes`).
+
+### Configure clients
 
 On each client, point apt at the cache:
 
@@ -114,6 +124,39 @@ To allow another client subnet, add it to the address list. The subnet must also
 /ip/firewall/address-list/add list=apt-cacher-clients address=10.0.2.0/24
 ```
 
+### Upgrade
+
+Stop every container before you add the new image. See [Upgrade fails with `Text file busy`](#upgrade-fails-with-text-file-busy).
+
+1. Upload the new `apt-cacher-arm64.tar`.
+2. Stop every container: `/container stop [find]`.
+3. Remove the apt-cacher container.
+4. Add it again with the same settings. Wait until its status is `stopped`.
+5. Start all containers.
+
+The cache is on a data mount, so it survives.
+
+### SSH
+
+`sshd` accepts public keys only. At start, `apt-cacher.sh` writes `AUTHORIZED_KEYS` to `/root/.ssh/authorized_keys`. It creates the ed25519 and RSA host keys in `/etc/ssh/host-keys` if they are missing, so the keys survive a container re-add.
+
+TCP forwarding is off (`AllowTcpForwarding no`), so you can't tunnel through the container.
+
+If SSH is unreachable, see [SSH is unreachable](#ssh-is-unreachable).
+
+### Remove
+
+1. Stop and remove the container:
+
+	```
+	/container/stop [find where comment~"apt-cacher"]
+	/container/remove [find where comment~"apt-cacher"]
+	```
+
+2. Remove the veth, bridge port, env list, mount list, firewall rule, address list, and DNS entry that `01-router-apt-cacher.rsc` created.
+3. To delete the cache and the SSH host keys, remove `/storage/container-data/apt-cacher`. To free the image space, remove `/storage/apt-cacher-arm64.tar`.
+4. Remove the `Acquire::http::Proxy` line from `/etc/apt/apt.conf.d/01proxy` on each client.
+
 ## Verify
 
 1. Check that the container is running:
@@ -136,43 +179,51 @@ To allow another client subnet, add it to the address list. The subnet must also
 
 	The log shows a request for each repository. A second `apt update` or `apt install` of the same package is served from the cache.
 
-## Upgrade
+## Gotchas and debugging
 
-If other containers on the router use the same Debian base, stop all of them before you add the new image. When a container that shares a layer is running, extraction fails with `Text file busy`.
+### Clients get `403 SSL CONNECT proxying not configured`
 
-1. Upload the new `apt-cacher-arm64.tar`.
-2. Stop every container: `/container stop [find]`.
-3. Remove the apt-cacher container.
-4. Add it again with the same settings. Wait until its status is `stopped`.
-5. Start all containers.
+**Symptom.** `apt` fails on an `https://` repository with `403 SSL CONNECT proxying not configured`.
+**Cause.** apt-cacher caches `http://` repositories only. It tunnels HTTPS only for hosts in `ALLOWED_SSL_LOCATIONS`.
+**Fix.** Keep the Debian and Ubuntu mirrors on `http://`. For another HTTPS repository, add its host to `ALLOWED_SSL_LOCATIONS`, then remove and add the container again.
 
-The cache is on a data mount, so it survives.
+### A client gets `403` from the proxy
 
-## Remove
+**Symptom.** `curl -sI http://apt-cacher.example.com:3142/report/` returns `403`.
+**Cause.** `ALLOWED_HOSTS` does not include the client.
+**Fix.** Add the client subnet to `ALLOWED_HOSTS` and to the `apt-cacher-clients` address list. Remove and add the container again.
 
-1. Stop and remove the container:
+### A change to an env variable has no effect
 
-	```
-	/container/stop [find where comment~"apt-cacher"]
-	/container/remove [find where comment~"apt-cacher"]
-	```
+**Symptom.** The container ignores a changed variable.
+**Cause.** RouterOS reads an env list only when you add the container.
+**Fix.** Remove the container and add it again. See [Upgrade](#upgrade).
 
-2. Remove the veth, bridge port, env list, mount list, firewall rule, address list, and DNS entry that `01-router-apt-cacher.rsc` created.
-3. To delete the cache and the SSH host keys, remove `/storage/container-data/apt-cacher`. To free the image space, remove `/storage/apt-cacher-arm64.tar`.
-4. Remove the `Acquire::http::Proxy` line from `/etc/apt/apt.conf.d/01proxy` on each client.
+### Clients time out after you add a firewall rule
 
-## How it runs
+**Symptom.** Clients cannot reach port 3142 after a new drop rule.
+**Cause.** The forward accept rule for port 3142 sits below the new rule.
+**Fix.** Move the accept rule back to the top of the forward chain (`place-before=0`).
 
-`apt-cacher.sh` is PID 1. It prepares the cache and log directories, writes the config, starts `apt-cacher -d`, and watches its PID file.
+### Upgrade fails with `Text file busy`
 
-On `SIGTERM` or `SIGINT`, it stops the daemon and exits with status 0. If the daemon dies, the container exits with status 1, and `restart-policy=on-failure` restarts it.
+**Symptom.** Extraction of the new image fails with `Text file busy`.
+**Cause.** A running container shares a layer with the new image.
+**Fix.** Stop every container, remove the apt-cacher container, add it again, wait for `stopped`, then start all containers.
 
-The Debian package uses cron for its report and cache cleanup. The image has no cron, so `apt-cacher.sh` runs both, and logrotate, every `MAINTENANCE_INTERVAL_SECONDS`. Their output goes to `/var/log/apt-cacher/maintenance.log`. `logrotate.conf` rotates the logs weekly or at 32 MB, keeps 8 rotations, and compresses them.
+### The container exits at start
 
-### SSH
+**Symptom.** `apt-cacher.sh` logs a reason and exits.
+**Cause.** `DAEMON_PORT` or `MAINTENANCE_INTERVAL_SECONDS` is not a positive integer, or `DISTINCT_NAMESPACES` is not `0` or `1`.
+**Fix.** Correct the variable and add the container again.
 
-`sshd` accepts public keys only. At start, `apt-cacher.sh` writes `AUTHORIZED_KEYS` to `/root/.ssh/authorized_keys`. It creates the ed25519 and RSA host keys in `/etc/ssh/host-keys` if they are missing, so the keys survive a container re-add.
+### SSH is unreachable
 
-TCP forwarding is off (`AllowTcpForwarding no`), so you can't tunnel through the container.
+**Symptom.** `ssh root@<container>` fails.
+**Cause.** `AUTHORIZED_KEYS` is unset, or TCP forwarding through the container is attempted. `AllowTcpForwarding` is `no`.
+**Fix.** Set `AUTHORIZED_KEYS` and add the container again, or open a shell with `/container/shell`.
 
-If SSH is unreachable, open a shell from RouterOS with `/container/shell`.
+## Related
+
+- [RouterOS container documentation](https://help.mikrotik.com/docs/display/ROS/Container)
+- [mikrotik-nginx](https://github.com/n4tash4/mikrotik-nginx): disk pinning
